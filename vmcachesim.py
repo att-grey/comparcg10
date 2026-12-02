@@ -3,6 +3,7 @@ import math
 import os
 import sys
 import re
+import random
 from collections import OrderedDict
 
 TEAM = "10"
@@ -268,6 +269,10 @@ def map_page(pid, vpage, page):
     vm["lru"][page] = True
     vm["used"][pid].add(vpage)
 
+def physical_address(page, vaddr):
+    #physical page number on top, the offset inside the page underneath
+    return (page << PAGE_BITS) | (vaddr & 0xFFF)
+
 def translate(pid, vaddr):
     #map vitrual page add for a process, hit,free, fault
     vpage = vaddr >> PAGE_BITS
@@ -277,14 +282,14 @@ def translate(pid, vaddr):
         page = vm["ppn"][pid][vpage]
         vm["lru"].move_to_end(page)   # slide 28 use bit: mark as just used
         vm["hits"] += 1
-        return "hit"
+        return physical_address(page, vaddr)
 
     #Free
     if vm["free_pages"]:
         page = vm["free_pages"].pop()
         map_page(pid, vpage, page)
         vm["from_free"] += 1
-        return "free"
+        return physical_address(page, vaddr)
 
     #Fault
     page, _ = vm["lru"].popitem(last=False)
@@ -293,7 +298,7 @@ def translate(pid, vaddr):
     invalidate_cache(page)
     map_page(pid, vpage, page)
     vm["faults"] += 1
-    return "fault"
+    return physical_address(page, vaddr)
 
 def free_process(pid):
     #when a trace ends, give all phy pages back
@@ -305,6 +310,107 @@ def free_process(pid):
         del vm["lru"][page]
         invalidate_cache(page)
         vm["free_pages"].append(page)
+
+#m3 part 1: the cache itself
+cache_state = {}
+
+def cache_setup(args, cache):
+    #rows of blocks, args.a ways per row, each block has a valid bit and a tag
+    rows = cache["rows"]
+    ways = args.a
+
+    cache_state["rows"] = rows
+    cache_state["ways"] = ways
+    cache_state["block_size"] = args.b
+    cache_state["offset_bits"] = cache["offset_bits"]
+    cache_state["index_bits"] = cache["index_bits"]
+    cache_state["policy"] = args.r
+
+    cache_state["valid"] = [[0] * ways for _ in range(rows)]
+    cache_state["tag"] = [[0] * ways for _ in range(rows)]
+
+    #round robin needs to remember which way it replaced last in each row
+    cache_state["next_way"] = [0] * rows
+
+    #a hit costs 1 cycle, a miss pulls the whole block 4 bytes at a time
+    cache_state["miss_cycles"] = 4 * math.ceil(args.b / 4)
+
+    cache_state["accesses"] = 0
+    cache_state["hits"] = 0
+    cache_state["compulsory"] = 0
+    cache_state["conflict"] = 0
+    cache_state["cycles"] = 0
+
+def pick_victim(index):
+    #every way in this row is taken, so one of them has to go
+    if cache_state["policy"] == "RND":
+        return random.randrange(cache_state["ways"])
+
+    way = cache_state["next_way"][index]
+    cache_state["next_way"][index] = (way + 1) % cache_state["ways"]
+    return way
+
+def access_row(index, tag):
+    #one row of the cache, which counts as one access whatever happens
+    cache_state["accesses"] += 1
+
+    valid = cache_state["valid"][index]
+    tags = cache_state["tag"][index]
+    ways = cache_state["ways"]
+
+    for way in range(ways):
+        if valid[way] and tags[way] == tag:
+            cache_state["hits"] += 1
+            cache_state["cycles"] += 1
+            return 1
+
+    miss_cycles = cache_state["miss_cycles"]
+
+    #nothing in this block yet, so the data was never going to be here
+    for way in range(ways):
+        if not valid[way]:
+            valid[way] = 1
+            tags[way] = tag
+            cache_state["compulsory"] += 1
+            cache_state["cycles"] += miss_cycles
+            return miss_cycles
+
+    #the row is full and none of the tags match, so something gets evicted
+    way = pick_victim(index)
+    tags[way] = tag
+    cache_state["conflict"] += 1
+    cache_state["cycles"] += miss_cycles
+    return miss_cycles
+
+def access_cache(phys_addr, num_bytes):
+    #an access can straddle a block boundary, and each block it touches is
+    #a separate row access. 7 bytes starting near the end of a block hit 2.
+    if num_bytes <= 0:
+        return 0
+
+    offset_bits = cache_state["offset_bits"]
+    index_bits = cache_state["index_bits"]
+    row_mask = cache_state["rows"] - 1
+
+    first_block = phys_addr >> offset_bits
+    last_block = (phys_addr + num_bytes - 1) >> offset_bits
+
+    cycles = 0
+    for block in range(first_block, last_block + 1):
+        index = block & row_mask
+        tag = block >> index_bits
+        cycles += access_row(index, tag)
+
+    return cycles
+
+def cache_stats():
+    return {
+        "accesses": cache_state["accesses"],
+        "hits": cache_state["hits"],
+        "compulsory": cache_state["compulsory"],
+        "conflict": cache_state["conflict"],
+        "cycles": cache_state["cycles"],
+    }
 
 def run_simulation(args, traces):
     #part 3: round robin the processes, n instructions each, until all traces end
@@ -332,8 +438,9 @@ def run_simulation(args, traces):
                 stop = min(start + slice_size, len(traces[pid]))
 
             for instruction in traces[pid][start:stop]:
-                for address, _length in instruction:
-                    translate(pid, address)
+                for address, length in instruction:
+                    phys_addr = translate(pid, address)
+                    access_cache(phys_addr, length)
                     vm["mapped"] += 1
 
             pos[pid] = stop
@@ -411,6 +518,7 @@ def main():
 
     traces = [parse_trace(f) for f in args.f]
     vm_setup(mem, len(traces))
+    cache_setup(args, cache)
     stats, per_process_used = run_simulation(args, traces)
 
     print_m2_results(stats, per_process_used, args.f, mem)
