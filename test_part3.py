@@ -30,6 +30,8 @@ def simulate(n=100, files=None, p=1024, u=50.0):
     mem = m.memory_calc(args)
     traces = [m.parse_trace(f) for f in args.f]
     m.vm_setup(mem, len(traces))
+    #the loop feeds the cache now, so it has to exist before the run
+    m.cache_setup(args, m.cache_calc(args))
     stats, per_process_used = m.run_simulation(args, traces)
     return m, stats, per_process_used, traces
 
