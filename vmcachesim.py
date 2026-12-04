@@ -328,6 +328,7 @@ def cache_setup(args, cache):
 
     cache_state["valid"] = [[0] * ways for _ in range(rows)]
     cache_state["tag"] = [[0] * ways for _ in range(rows)]
+    cache_state["ever_used"] = [[False] * ways for _ in range(rows)]
 
     #round robin needs to remember which way it replaced last in each row
     cache_state["next_way"] = [0] * rows
@@ -371,6 +372,7 @@ def access_row(index, tag):
         if not valid[way]:
             valid[way] = 1
             tags[way] = tag
+            cache_state["ever_used"][index][way] = True
             cache_state["compulsory"] += 1
             cache_state["cycles"] += miss_cycles
             return miss_cycles
@@ -426,6 +428,7 @@ def run_simulation(args, traces):
 
     #every address we hand to translate()
     vm["mapped"] = 0
+    m3 = {"instructions": 0, "instruction_bytes": 0, "srcdst_bytes": 0, "extra_cycles": 0}
 
     while active:
         finished = []
@@ -438,9 +441,20 @@ def run_simulation(args, traces):
                 stop = min(start + slice_size, len(traces[pid]))
 
             for instruction in traces[pid][start:stop]:
-                for address, length in instruction:
+                m3["instructions"] += 1
+                m3["instruction_bytes"] += instruction[0][1]
+                m3["extra_cycles"] += 2  # each instruction costs 2 cycles
+
+                for access_index, (address, length) in enumerate(instruction):
+                    if access_index > 0:  # dstM or srcM
+                        m3["srcdst_bytes"] += length
+                        m3["extra_cycles"] += 1
+
+                    faults_before = vm["faults"]
                     phys_addr = translate(pid, address)
                     access_cache(phys_addr, length)
+                    if vm["faults"] > faults_before:
+                        m3["extra_cycles"] += 100
                     vm["mapped"] += 1
 
             pos[pid] = stop
@@ -462,6 +476,9 @@ def run_simulation(args, traces):
 
     #page table entries each process touched, for the wasted space numbers
     per_process_used = [len(used) for used in vm["used"]]
+    m3["cycles"] = cache_state["cycles"] + m3["extra_cycles"]
+    # Keep the M2 function return interface unchanged for existing team tests.
+    vm["m3_stats"] = m3
 
     return stats, per_process_used
 
@@ -509,6 +526,55 @@ def print_m2_results(stats, per_process_used, trace_names, mem):
         line("Page Table Wasted:", f"{wasted} bytes", tab)
         print()
 
+def print_m3_results(cache, m3, mapped_addresses):
+    """Print M3 after the existing M1 and M2 results."""
+    accesses = cache_state["accesses"]
+    hits = cache_state["hits"]
+    compulsory = cache_state["compulsory"]
+    conflict = cache_state["conflict"]
+    misses = compulsory + conflict
+    total_blocks = cache["total_blocks"]
+
+    if accesses != hits + misses:
+        raise ValueError("Cache accesses must equal hits plus misses")
+    if m3["instructions"] == 0:
+        raise ValueError("Cannot calculate CPI with zero instructions")
+
+    # Slots that were never filled, not slots currently invalid after cleanup.
+    unused_blocks = sum(not used for row in cache_state["ever_used"] for used in row)
+    unused_kb = unused_blocks * cache["impl_bytes"] / total_blocks / 1024
+    waste_pct = unused_kb / cache["impl_kb"] * 100
+    waste_cost = unused_kb * COST_PER_KB
+
+    hit_rate = 100 * hits / accesses if accesses else 0.0
+    miss_rate = 100 * misses / accesses if accesses else 0.0
+    cpi = m3["cycles"] / m3["instructions"]
+
+    def line(label, value):
+        print(f"{label:<32}{value}")
+
+    print()
+    print("***** CACHE SIMULATION RESULTS *****")
+    print()
+    line("Total Cache Accesses:", f"{accesses} ({mapped_addresses} addresses)")
+    line("--- Instruction Bytes:", m3["instruction_bytes"])
+    line("--- SrcDst Bytes:", m3["srcdst_bytes"])
+    line("Cache Hits:", hits)
+    line("Cache Misses:", misses)
+    line("--- Compulsory Misses:", compulsory)
+    line("--- Conflict Misses:", conflict)
+    print()
+    print("***** *****    CACHE HIT & MISS RATE:       ***** *****")
+    print()
+    line("Hit Rate:", f"{hit_rate:.4f}%")
+    line("Miss Rate:", f"{miss_rate:.4f}%")
+    line("CPI:", f"{cpi:.2f} Cycles/Instruction ({m3['cycles']})")
+    line("Unused Cache Space:",
+         f"{unused_kb:.2f} KB / {cache['impl_kb']:.2f} KB = "
+         f"{waste_pct:.2f}% Waste: ${waste_cost:.2f}/chip")
+    line("Unused Cache Blocks:", f"{unused_blocks} / {total_blocks}")
+
+
 def main():
     args = parse_args()
     validate(args)
@@ -522,6 +588,7 @@ def main():
     stats, per_process_used = run_simulation(args, traces)
 
     print_m2_results(stats, per_process_used, args.f, mem)
+    print_m3_results(cache, vm["m3_stats"], stats["mapped"])
 
 if __name__ == "__main__":
     main()
